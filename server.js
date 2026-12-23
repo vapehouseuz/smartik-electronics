@@ -53,8 +53,7 @@ CREATE TABLE IF NOT EXISTS wallet_log (
 );
 `);
 
-const seedCount = db.prepare("SELECT COUNT(*) n FROM products").get().n;
-if (!seedCount) {
+if (!db.prepare("SELECT COUNT(*) n FROM products").get().n) {
   const add = db.prepare("INSERT INTO products(title,price,stock,category) VALUES(?,?,?,?)");
   [
     ["Смартфон SMARTIK S1", 2499000, 8, "Смартфоны"],
@@ -74,17 +73,14 @@ function verifyTelegramInitData(initData) {
     .map(([k, v]) => `${k}=${v}`).join("\n");
   const secret = crypto.createHmac("sha256", "WebAppData").update(BOT_TOKEN).digest();
   const calculated = crypto.createHmac("sha256", secret).update(dataCheckString).digest("hex");
-  const a = Buffer.from(calculated, "hex");
-  const b = Buffer.from(hash, "hex");
+  const a = Buffer.from(calculated, "hex"), b = Buffer.from(hash, "hex");
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   const authDate = Number(params.get("auth_date") || 0);
   if (!authDate || Math.abs(Date.now() / 1000 - authDate) > 86400) return null;
   try { return JSON.parse(params.get("user") || "null"); } catch { return null; }
 }
-
 function auth(req, res, next) {
-  const initData = req.get("x-telegram-init-data") || "";
-  let tgUser = verifyTelegramInitData(initData);
+  let tgUser = verifyTelegramInitData(req.get("x-telegram-init-data") || "");
   if (!tgUser && DEV_AUTH) tgUser = { id: 100000001, first_name: "SMARTIK Test", username: "smartik_test" };
   if (!tgUser) return res.status(401).json({ error: "Откройте магазин через Telegram." });
   const id = String(tgUser.id);
@@ -96,14 +92,30 @@ function auth(req, res, next) {
 }
 const isAdmin = id => ADMIN_IDS.has(String(id));
 const fmt = n => `${Number(n).toLocaleString("ru-RU")} сум`;
+let bot = null;
+function notifyAdmins(message, extra) {
+  if (!bot) return;
+  for (const id of ADMIN_IDS) bot.telegram.sendMessage(id, message, extra).catch(err => console.error("Admin notification failed:", err.message));
+}
+function notifyUser(userId, message) {
+  if (bot) bot.telegram.sendMessage(userId, message).catch(err => console.error("Customer notification failed:", err.message));
+}
+function orderText(order) {
+  const user = db.prepare("SELECT first_name,username,id FROM users WHERE id=?").get(order.user_id);
+  const items = JSON.parse(order.items_json);
+  return `🛒 Заказ #${order.id}\nПокупатель: ${user?.first_name || "Покупатель"}${user?.username ? " @" + user.username : ""} (${order.user_id})\n\n${items.map(x => `• ${x.title} × ${x.qty} — ${fmt(x.price * x.qty)}`).join("\n")}\n\nСумма: ${fmt(order.total)}\nСтатус: ${order.status === "new" ? "ожидает подтверждения" : order.status === "confirmed" ? "подтверждён" : "отклонён"}`;
+}
+function orderButtons(id) {
+  return Markup.inlineKeyboard([
+    [Markup.button.callback("✅ Подтвердить", `order:approve:${id}`), Markup.button.callback("❌ Отклонить", `order:reject:${id}`)]
+  ]);
+}
+
 const app = express();
 app.use(express.json({ limit: "100kb" }));
 app.use(express.static(path.join(__dirname, "public")));
-
 app.get("/api/health", (_req, res) => res.json({ ok: true, app: "SMARTIK" }));
-app.get("/api/products", (_req, res) => {
-  res.json(db.prepare("SELECT id,title,price,stock,category FROM products WHERE active=1 ORDER BY id DESC").all());
-});
+app.get("/api/products", (_req, res) => res.json(db.prepare("SELECT id,title,price,stock,category FROM products WHERE active=1 ORDER BY id DESC").all()));
 app.get("/api/profile", auth, (req, res) => {
   const u = db.prepare("SELECT id,first_name,username,balance,reserved,language FROM users WHERE id=?").get(req.user.id);
   res.json({ ...u, available: u.balance - u.reserved });
@@ -132,7 +144,8 @@ app.post("/api/orders", auth, (req, res) => {
   });
   try {
     const result = createOrder();
-    notifyAdmins(`🛒 Новый заказ #${result.id}\nПокупатель: ${req.user.first_name} (${req.user.id})\nСумма: ${fmt(result.total)}\nСтатус: ожидает подтверждения.`);
+    const order = db.prepare("SELECT * FROM orders WHERE id=?").get(result.id);
+    notifyAdmins(`🛒 Новый заказ!\n\n${orderText(order)}`, orderButtons(result.id));
     res.json({ ok: true, ...result });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
@@ -144,8 +157,7 @@ app.post("/api/wallet/topups", auth, (req, res) => {
   res.json({ ok: true, id: r.lastInsertRowid, message: "Заявка отправлена. Реквизиты сообщит администратор." });
 });
 app.post("/api/wallet/withdrawals", auth, (req, res) => {
-  const amount = Math.floor(Number(req.body.amount));
-  const card = String(req.body.cardLast4 || "").replace(/\D/g, "");
+  const amount = Math.floor(Number(req.body.amount)), card = String(req.body.cardLast4 || "").replace(/\D/g, "");
   if (!Number.isSafeInteger(amount) || amount < 1000 || card.length !== 4) return res.status(400).json({ error: "Укажите сумму и последние 4 цифры карты." });
   const reserve = db.transaction(() => {
     const u = db.prepare("SELECT balance,reserved FROM users WHERE id=?").get(req.user.id);
@@ -162,11 +174,6 @@ app.post("/api/wallet/withdrawals", auth, (req, res) => {
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
 
-function notifyAdmins(message) {
-  if (!bot) return;
-  for (const id of ADMIN_IDS) bot.telegram.sendMessage(id, message).catch(err => console.error("Admin notification failed:", err.message));
-}
-let bot = null;
 if (BOT_TOKEN) {
   bot = new Telegraf(BOT_TOKEN);
   bot.start(ctx => {
@@ -175,7 +182,45 @@ if (BOT_TOKEN) {
   });
   bot.command("admin", ctx => {
     if (!isAdmin(ctx.from.id)) return ctx.reply("Нет доступа.");
-    ctx.reply("Команды администратора:\n/products\n/addproduct NAME | PRICE | STOCK | CATEGORY\n/topups\n/withdrawals\n/approve_topup ID\n/reject_topup ID\n/approve_withdrawal ID\n/reject_withdrawal ID");
+    ctx.reply("Команды администратора:\n/orders — новые заказы\n/order ID — детали заказа\n/products — товары\n/addproduct NAME | PRICE | STOCK | CATEGORY\n/topups — пополнения\n/withdrawals — выводы");
+  });
+  bot.command("orders", ctx => {
+    if (!isAdmin(ctx.from.id)) return ctx.reply("Нет доступа.");
+    const rows = db.prepare("SELECT * FROM orders WHERE status='new' ORDER BY id DESC LIMIT 20").all();
+    if (!rows.length) return ctx.reply("Новых заказов нет.");
+    for (const o of rows) ctx.reply(orderText(o), orderButtons(o.id));
+  });
+  bot.command("order", ctx => {
+    if (!isAdmin(ctx.from.id)) return ctx.reply("Нет доступа.");
+    const id = Number(ctx.message.text.split(/\s+/)[1]);
+    const o = db.prepare("SELECT * FROM orders WHERE id=?").get(id);
+    if (!o) return ctx.reply("Заказ не найден.");
+    ctx.reply(orderText(o), o.status === "new" ? orderButtons(o.id) : undefined);
+  });
+  bot.action(/^order:(approve|reject):(\d+)$/, async ctx => {
+    if (!isAdmin(ctx.from.id)) return ctx.answerCbQuery("Нет доступа.", { show_alert: true });
+    const action = ctx.match[1], id = Number(ctx.match[2]);
+    try {
+      const tx = db.transaction(() => {
+        const o = db.prepare("SELECT * FROM orders WHERE id=?").get(id);
+        if (!o || o.status !== "new") throw new Error("Заказ уже обработан или не найден.");
+        if (action === "approve") {
+          db.prepare("UPDATE orders SET status='confirmed' WHERE id=? AND status='new'").run(id);
+        } else {
+          const items = JSON.parse(o.items_json);
+          for (const item of items) db.prepare("UPDATE products SET stock=stock+? WHERE id=?").run(item.qty, item.id);
+          db.prepare("UPDATE orders SET status='rejected' WHERE id=? AND status='new'").run(id);
+        }
+        return o;
+      });
+      const o = tx();
+      const status = action === "approve" ? "подтверждён" : "отклонён";
+      await ctx.editMessageText(`${orderText({ ...o, status: action === "approve" ? "confirmed" : "rejected" })}\n\n${action === "approve" ? "✅ Администратор подтвердил заказ." : "❌ Заказ отклонён, остатки товаров возвращены."}`);
+      await ctx.answerCbQuery(action === "approve" ? "Заказ подтверждён" : "Заказ отклонён");
+      notifyUser(o.user_id, action === "approve" ? `✅ Ваш заказ #${id} подтверждён администратором SMARTIK. Мы свяжемся с вами для уточнения доставки.` : `❌ Ваш заказ #${id} отклонён. Если нужна помощь, напишите администратору SMARTIK.`);
+    } catch (e) {
+      await ctx.answerCbQuery(e.message, { show_alert: true });
+    }
   });
   bot.command("products", ctx => {
     if (!isAdmin(ctx.from.id)) return ctx.reply("Нет доступа.");
@@ -186,8 +231,7 @@ if (BOT_TOKEN) {
     if (!isAdmin(ctx.from.id)) return ctx.reply("Нет доступа.");
     const parts = ctx.message.text.replace(/^\/addproduct\s*/i, "").split("|").map(s => s.trim());
     if (parts.length !== 4) return ctx.reply("Формат: /addproduct Название | Цена | Остаток | Категория");
-    const [name, priceRaw, stockRaw, category] = parts;
-    const price = Number(priceRaw), stock = Number(stockRaw);
+    const [name, priceRaw, stockRaw, category] = parts, price = Number(priceRaw), stock = Number(stockRaw);
     if (!name || !Number.isSafeInteger(price) || price < 0 || !Number.isSafeInteger(stock) || stock < 0) return ctx.reply("Проверьте название, цену и остаток.");
     const r = db.prepare("INSERT INTO products(title,price,stock,category) VALUES(?,?,?,?)").run(name, price, stock, category || "Электроника");
     ctx.reply(`Товар добавлен: #${r.lastInsertRowid} ${name}`);
@@ -251,5 +295,4 @@ if (BOT_TOKEN) {
   process.once("SIGINT", () => bot.stop("SIGINT"));
   process.once("SIGTERM", () => bot.stop("SIGTERM"));
 }
-
 app.listen(PORT, () => console.log(`SMARTIK server listening on ${PORT}`));
