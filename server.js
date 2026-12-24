@@ -95,7 +95,6 @@ function auth(req,res,next) {
  req.user=db.prepare("SELECT * FROM users WHERE id=?").get(id); next();
 }
 const admin=(req,res,next)=>isAdmin(req.user.id)?next():res.status(403).json({error:"Нет доступа."});
-require("./admin")(app, db, auth, admin);
 function encryptCard(card) {
  if (!/^[A-Za-z0-9+/]{43}=$/.test(WALLET_ENCRYPTION_KEY)) throw Error("Администратор не настроил WALLET_ENCRYPTION_KEY (32 байта в Base64). Вывод временно недоступен.");
  const key=Buffer.from(WALLET_ENCRYPTION_KEY,"base64"); if(key.length!==32) throw Error("Неверный WALLET_ENCRYPTION_KEY.");
@@ -113,6 +112,7 @@ function tellAdmins(msg,extra){if(bot) for(const id of ADMIN_IDS) bot.telegram.s
 function adminTopupButtons(id){return Markup.inlineKeyboard([[Markup.button.callback("✅ Подтвердить оплату",`topup:ok:${id}`),Markup.button.callback("❌ Отклонить",`topup:no:${id}`)]])}
 
 app.use(express.json({limit:"100kb"}));
+require("./admin")(app, db, auth, admin);
 app.use(express.static(path.join(__dirname,"public")));
 app.get("/api/health",(_q,s)=>s.json({ok:true,app:"SMARTIK"}));
 app.get("/api/products",(_q,s)=>s.json(db.prepare("SELECT id,title,price,stock,category FROM products WHERE active=1 ORDER BY id DESC").all()));
