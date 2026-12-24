@@ -41,4 +41,4 @@ async function withdraw(){try{const r=await api("/api/wallet/withdrawals",{amoun
 document.getElementById("language").onchange=e=>api("/api/language",{language:e.target.value}).catch(()=>{});
 async function init(){try{products=await api("/api/products");renderProducts();if(initData)await loadProfile()}catch(e){document.getElementById("products").textContent=e.message}}
 init();
-</script></body></html>
+</script><script src="/admin.js"></script></body></html>
