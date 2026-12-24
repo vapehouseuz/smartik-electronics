@@ -95,6 +95,7 @@ function auth(req,res,next) {
  req.user=db.prepare("SELECT * FROM users WHERE id=?").get(id); next();
 }
 const admin=(req,res,next)=>isAdmin(req.user.id)?next():res.status(403).json({error:"Нет доступа."});
+require("./admin")(app, db, auth, admin);
 function encryptCard(card) {
  if (!/^[A-Za-z0-9+/]{43}=$/.test(WALLET_ENCRYPTION_KEY)) throw Error("Администратор не настроил WALLET_ENCRYPTION_KEY (32 байта в Base64). Вывод временно недоступен.");
  const key=Buffer.from(WALLET_ENCRYPTION_KEY,"base64"); if(key.length!==32) throw Error("Неверный WALLET_ENCRYPTION_KEY.");
